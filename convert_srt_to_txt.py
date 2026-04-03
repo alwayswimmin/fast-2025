@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-import os
 import re
+import sys
 from pathlib import Path
 
 SRC_DIR = Path("srt")
 OUT_DIR = Path("txt")
 
-# create output dir
-OUT_DIR.mkdir(exist_ok=True)
 
 def srt_to_text(srt_content: str) -> str:
     """
@@ -33,13 +31,36 @@ def srt_to_text(srt_content: str) -> str:
 
 
 def process_all_srts():
-    for srt_path in SRC_DIR.glob("*.srt"):
-        text = srt_to_text(srt_path.read_text(encoding="utf-8", errors="ignore"))
+    if not SRC_DIR.exists():
+        print(f"ERROR: Source directory '{SRC_DIR}' does not exist.", file=sys.stderr)
+        sys.exit(1)
 
-        out_path = OUT_DIR / (srt_path.stem + ".txt")
-        out_path.write_text(text, encoding="utf-8")
+    OUT_DIR.mkdir(exist_ok=True)
 
-        print(f"Converted: {srt_path.name} → {out_path.name}")
+    srt_files = sorted(SRC_DIR.glob("*.srt"))
+    if not srt_files:
+        print(f"No .srt files found in '{SRC_DIR}'.")
+        return
+
+    errors = []
+    for srt_path in srt_files:
+        try:
+            text = srt_to_text(srt_path.read_text(encoding="utf-8", errors="ignore"))
+
+            out_path = OUT_DIR / (srt_path.stem + ".txt")
+            out_path.write_text(text, encoding="utf-8")
+
+            print(f"Converted: {srt_path.name} → {out_path.name}")
+        except Exception as e:
+            print(f"ERROR converting {srt_path.name}: {e}", file=sys.stderr)
+            errors.append(srt_path.name)
+
+    if errors:
+        print(
+            f"\nFailed to convert {len(errors)} file(s): {', '.join(errors)}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 
 if __name__ == "__main__":

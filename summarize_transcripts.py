@@ -1,27 +1,42 @@
 #!/usr/bin/env python3
 import os
+import sys
 from pathlib import Path
 import time
 
 from openai import OpenAI
-from openai import APIError, RateLimitError
+from openai import (
+    APIConnectionError,
+    APIError,
+    APITimeoutError,
+    AuthenticationError,
+    BadRequestError,
+    RateLimitError,
+)
 
 # ---------- CONFIG ----------
 TXT_DIR = Path("txt")
 OUT_DIR = Path("summary")
-# MODEL = "gpt-4o-mini"  # change to another model if you prefer
-MODEL = "gpt-5.1"  # change to another model if you prefer
-MAX_RETRIES = 3
+MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
+MAX_RETRIES = int(os.environ.get("OPENAI_MAX_RETRIES", "5"))
 # ----------------------------
 
 def get_client():
-    # Uses OPENAI_API_KEY from environment
-    # export OPENAI_API_KEY="sk-..."
+    api_key = os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        print(
+            "ERROR: OPENAI_API_KEY environment variable is not set.\n"
+            "  export OPENAI_API_KEY='sk-...'",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     return OpenAI()
 
 def summarize_text(client, text, filename_for_context):
     """
     Call OpenAI to summarize a transcript.
+    Retries on transient errors (rate-limit, connection, timeout, server errors).
+    Fails immediately on non-retryable errors (auth, bad request).
     """
     prompt = f"""
 You are summarizing a transcript from an audio or video talk.
@@ -44,6 +59,7 @@ Write clearly in plain English.
         {"role": "user", "content": text},
     ]
 
+    last_exception = None
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             resp = client.chat.completions.create(
@@ -51,22 +67,28 @@ Write clearly in plain English.
                 messages=messages,
                 temperature=0.2,
             )
-            return resp.choices[0].message.content.strip()
-        except RateLimitError as e:
+            content = resp.choices[0].message.content
+            if content is None:
+                raise RuntimeError("Model returned an empty response (content is None).")
+            return content.strip()
+        except (AuthenticationError, BadRequestError):
+            # Non-retryable — re-raise immediately
+            raise
+        except (RateLimitError, APIConnectionError, APITimeoutError, APIError) as e:
+            last_exception = e
             wait = 5 * attempt
-            print(f"Rate limit hit (attempt {attempt}/{MAX_RETRIES}). Sleeping {wait}s...")
-            time.sleep(wait)
-        except APIError as e:
-            print(f"API error on attempt {attempt}/{MAX_RETRIES}: {e}")
-            wait = 5 * attempt
+            print(f"  Transient error on attempt {attempt}/{MAX_RETRIES}: {e}")
+            print(f"  Retrying in {wait}s...")
             time.sleep(wait)
 
-    raise RuntimeError("Failed to summarize after multiple retries.")
+    raise RuntimeError(
+        f"Failed to summarize after {MAX_RETRIES} retries. Last error: {last_exception}"
+    )
 
 def main():
     if not TXT_DIR.exists():
-        print(f"Input directory '{TXT_DIR}' does not exist.")
-        return
+        print(f"ERROR: Input directory '{TXT_DIR}' does not exist.", file=sys.stderr)
+        sys.exit(1)
 
     OUT_DIR.mkdir(exist_ok=True)
 
@@ -77,10 +99,12 @@ def main():
         print(f"No .txt files found in '{TXT_DIR}'.")
         return
 
-    for txt_path in txt_files:
-        out_path = OUT_DIR / (txt_path.stem + ".summary.txt")
+    errors = []
 
-        # Skip if already summarized (optional; comment this out if you want to overwrite)
+    for txt_path in txt_files:
+        out_path = OUT_DIR / (txt_path.stem + ".summary.md")
+
+        # Skip if already summarized
         if out_path.exists():
             print(f"Skipping existing summary: {out_path.name}")
             continue
@@ -91,18 +115,30 @@ def main():
 
         # Quick sanity guard against empty or tiny files
         if len(text.strip()) < 50:
-            print(f"  File too short or empty, writing trivial summary.")
+            print("  File too short or empty, writing placeholder.")
             out_path.write_text("Transcript too short or empty to summarize.", encoding="utf-8")
             continue
 
         try:
             summary = summarize_text(client, text, txt_path.name)
             out_path.write_text(summary, encoding="utf-8")
+            print(f"  Saved: {out_path.name}")
+        except (AuthenticationError, BadRequestError) as e:
+            # Fatal errors — stop processing entirely
+            print(f"FATAL: {e}", file=sys.stderr)
+            sys.exit(1)
         except Exception as e:
-            print(f"  ERROR summarizing {txt_path.name}: {e}")
+            print(f"  ERROR summarizing {txt_path.name}: {e}", file=sys.stderr)
+            errors.append(txt_path.name)
+
+    if errors:
+        print(
+            f"\nFailed to summarize {len(errors)} file(s): {', '.join(errors)}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     print("Done summarizing all transcripts.")
 
 if __name__ == "__main__":
     main()
-
